@@ -1,0 +1,14 @@
+# Local browser profiles and diagnostic data
+/edge-cdp-profile/
+/edge-diagram-profile/
+/edge-doc-profile/
+/edge-doc-profile-admin/
+/frontend-react/.chrome-diagnose/
+
+# Local environment and generated files
+**/.env
+**/.env.*
+!**/.env.example
+*.log
+Thumbs.db
+.DS_Store
