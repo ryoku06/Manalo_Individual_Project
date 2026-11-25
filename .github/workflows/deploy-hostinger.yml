@@ -1,0 +1,177 @@
+name: Deploy FruitCrop to Hostinger
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fruitcrop-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend-react/package-lock.json
+
+      - name: Build React frontend
+        working-directory: frontend-react
+        env:
+          VITE_API_BASE_URL: https://api-fruitcrop.projectsmiledentalclinic.com/api
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up PHP for production dependencies
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: ctype, curl, dom, fileinfo, filter, hash, mbstring, openssl, pcre, pdo, pdo_mysql, session, tokenizer, xml
+          tools: composer:v2
+
+      - name: Install Laravel production dependencies
+        working-directory: backend-laravel
+        run: composer install --no-dev --prefer-dist --no-interaction --no-progress --optimize-autoloader
+
+      - name: Prepare Laravel environment file
+        env:
+          APP_KEY: ${{ secrets.FRUITCROP_APP_KEY }}
+          DB_DATABASE: ${{ secrets.FRUITCROP_DB_DATABASE }}
+          DB_USERNAME: ${{ secrets.FRUITCROP_DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.FRUITCROP_DB_PASSWORD }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const required = ['APP_KEY', 'DB_DATABASE', 'DB_USERNAME', 'DB_PASSWORD'];
+          const missing = required.filter((name) => !process.env[name]);
+          if (missing.length) {
+            throw new Error(`Missing GitHub Actions secrets: ${missing.join(', ')}`);
+          }
+
+          const quote = (value) => `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n')}"`;
+          const values = {
+            APP_NAME: 'FruitCrop',
+            APP_ENV: 'production',
+            APP_KEY: process.env.APP_KEY,
+            APP_DEBUG: 'false',
+            APP_URL: 'https://api-fruitcrop.projectsmiledentalclinic.com',
+            FRUITCROP_FRONTEND_URL: 'https://fruitcrop.projectsmiledentalclinic.com',
+            LOG_CHANNEL: 'stack',
+            LOG_LEVEL: 'error',
+            DB_CONNECTION: 'mysql',
+            DB_HOST: 'localhost',
+            DB_PORT: '3306',
+            DB_DATABASE: process.env.DB_DATABASE,
+            DB_USERNAME: process.env.DB_USERNAME,
+            DB_PASSWORD: process.env.DB_PASSWORD,
+            SESSION_DRIVER: 'file',
+            CACHE_STORE: 'file',
+            QUEUE_CONNECTION: 'sync',
+            FILESYSTEM_DISK: 'local',
+            MAIL_MAILER: 'log',
+          };
+
+          const content = Object.entries(values)
+            .map(([name, value]) => `${name}=${quote(value)}`)
+            .join('\n') + '\n';
+          fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'fruitcrop.env'), content, { mode: 0o600 });
+          NODE
+
+      - name: Package Laravel application
+        run: |
+          tar -czf "$RUNNER_TEMP/fruitcrop-backend.tar.gz" \
+            --exclude='./.env' \
+            --exclude='./tests' \
+            --exclude='./database/database.sqlite' \
+            -C backend-laravel .
+
+      - name: Configure SSH and verify Hostinger host key
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USERNAME: ${{ secrets.HOSTINGER_USERNAME }}
+          HOSTINGER_SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          HOSTINGER_HOST_FINGERPRINT: ${{ secrets.HOSTINGER_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          test -n "$HOSTINGER_HOST"
+          test -n "$HOSTINGER_PORT"
+          test -n "$HOSTINGER_USERNAME"
+          test -n "$HOSTINGER_SSH_KEY"
+          test -n "$HOSTINGER_HOST_FINGERPRINT"
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$HOSTINGER_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          ssh-keyscan -p "$HOSTINGER_PORT" "$HOSTINGER_HOST" 2>/dev/null > "$HOME/.ssh/known_hosts"
+          ssh-keygen -lf "$HOME/.ssh/known_hosts" -E sha256 | awk '{print $2}' | grep -Fx "$HOSTINGER_HOST_FINGERPRINT"
+
+      - name: Create deployment directories
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USERNAME: ${{ secrets.HOSTINGER_USERNAME }}
+        run: |
+          ssh -p "$HOSTINGER_PORT" "$HOSTINGER_USERNAME@$HOSTINGER_HOST" \
+            'mkdir -p "$HOME/domains/projectsmiledentalclinic.com/public_html/fruitcrop" \
+                     "$HOME/domains/projectsmiledentalclinic.com/public_html/api-fruitcrop" \
+                     "$HOME/domains/projectsmiledentalclinic.com/fruitcrop-api"'
+
+      - name: Upload frontend and Laravel release
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USERNAME: ${{ secrets.HOSTINGER_USERNAME }}
+        run: |
+          set -euo pipefail
+          REMOTE="$HOSTINGER_USERNAME@$HOSTINGER_HOST"
+          scp -P "$HOSTINGER_PORT" -r frontend-react/dist/. \
+            "$REMOTE:domains/projectsmiledentalclinic.com/public_html/fruitcrop/"
+          scp -P "$HOSTINGER_PORT" "$RUNNER_TEMP/fruitcrop-backend.tar.gz" \
+            "$REMOTE:domains/projectsmiledentalclinic.com/fruitcrop-backend.tar.gz"
+          scp -P "$HOSTINGER_PORT" "$RUNNER_TEMP/fruitcrop.env" \
+            "$REMOTE:domains/projectsmiledentalclinic.com/fruitcrop-api/.env"
+          scp -P "$HOSTINGER_PORT" backend-laravel/public/.htaccess \
+            "$REMOTE:domains/projectsmiledentalclinic.com/public_html/api-fruitcrop/.htaccess"
+          scp -P "$HOSTINGER_PORT" deployment/hostinger/api-index.php \
+            "$REMOTE:domains/projectsmiledentalclinic.com/public_html/api-fruitcrop/index.php"
+
+      - name: Run Laravel deployment commands
+        env:
+          HOSTINGER_HOST: ${{ secrets.HOSTINGER_HOST }}
+          HOSTINGER_PORT: ${{ secrets.HOSTINGER_PORT }}
+          HOSTINGER_USERNAME: ${{ secrets.HOSTINGER_USERNAME }}
+        run: |
+          ssh -p "$HOSTINGER_PORT" "$HOSTINGER_USERNAME@$HOSTINGER_HOST" 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          BASE="$HOME/domains/projectsmiledentalclinic.com"
+          APP="$BASE/fruitcrop-api"
+          PUBLIC="$BASE/public_html/api-fruitcrop"
+
+          tar -xzf "$BASE/fruitcrop-backend.tar.gz" -C "$APP"
+          rm -f "$BASE/fruitcrop-backend.tar.gz"
+          chmod 600 "$APP/.env"
+          mkdir -p "$APP/storage/framework/cache/data" "$APP/storage/framework/sessions" \
+                   "$APP/storage/framework/views" "$APP/storage/logs" "$APP/bootstrap/cache"
+          chmod -R u+rwX "$APP/storage" "$APP/bootstrap/cache"
+
+          cd "$APP"
+          php -r 'if (PHP_VERSION_ID < 80300) { fwrite(STDERR, "PHP 8.3 or newer is required for Laravel 13.\n"); exit(1); }'
+          php artisan migrate --force
+          php artisan optimize:clear
+          php artisan config:cache
+          php artisan view:cache
+          printf 'Laravel deployment completed. Public API directory: %s\n' "$PUBLIC"
+          REMOTE
