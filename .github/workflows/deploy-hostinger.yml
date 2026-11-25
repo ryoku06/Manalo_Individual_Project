@@ -115,8 +115,18 @@ jobs:
           mkdir -p "$HOME/.ssh"
           printf '%s\n' "$HOSTINGER_SSH_KEY" > "$HOME/.ssh/id_ed25519"
           chmod 600 "$HOME/.ssh/id_ed25519"
-          ssh-keyscan -p "$HOSTINGER_PORT" "$HOSTINGER_HOST" 2>/dev/null > "$HOME/.ssh/known_hosts"
-          ssh-keygen -lf "$HOME/.ssh/known_hosts" -E sha256 | awk '{print $2}' | grep -Fx "$HOSTINGER_HOST_FINGERPRINT"
+          ssh-keyscan -p "$HOSTINGER_PORT" "$HOSTINGER_HOST" > "$HOME/.ssh/known_hosts" 2>"$RUNNER_TEMP/ssh-keyscan.log" || true
+          if [ ! -s "$HOME/.ssh/known_hosts" ]; then
+            cat "$RUNNER_TEMP/ssh-keyscan.log"
+            echo "Hostinger did not return an SSH host key."
+            exit 1
+          fi
+          SCANNED_FINGERPRINTS="$(ssh-keygen -lf "$HOME/.ssh/known_hosts" -E sha256 | awk '{print $2}')"
+          printf 'Hostinger SSH fingerprints scanned: %s\n' "$SCANNED_FINGERPRINTS"
+          if ! printf '%s\n' "$SCANNED_FINGERPRINTS" | grep -Fxq "$HOSTINGER_HOST_FINGERPRINT"; then
+            echo "The scanned Hostinger fingerprint does not match HOSTINGER_HOST_FINGERPRINT."
+            exit 1
+          fi
 
       - name: Create deployment directories
         env:
